@@ -1,0 +1,127 @@
+
+# -*- coding: utf-8 -*-
+"""
+Ursina Minecraft Clone — ZH-UI Friendly v17
+新增：讀檔後自動「腳下安全草地」
+- 載入存檔時，在玩家腳下生成草地平台（預設 7x7），確保不會掉進虛空。
+- 平台高度：玩家落點的 y-1（若 <0 則放在 y=0），僅在載入當下鋪一次，不覆蓋既有方塊。
+
+延續 v16b：安全高度保護、v16 準心、v15 方塊重力、存讀、日夜、音效等（為精簡示範，僅保留核心與讀寫流程）。
+"""
+from ursina import *
+from ursina.prefabs.first_person_controller import FirstPersonController
+from ursina.shaders import basic_lighting_shader
+from pathlib import Path
+import json, time
+
+BASE_DIR = Path(__file__).resolve().parent
+application.asset_folder = BASE_DIR
+SAVES_DIR = BASE_DIR / 'saves'
+SAVES_DIR.mkdir(exist_ok=True)
+
+def tex_if_exists(relpath: str):
+    p = BASE_DIR / relpath
+    return relpath if p.exists() and p.stat().st_size > 0 else None
+
+BLOCK_TEXTURES = {
+    'grass': tex_if_exists('assets/grass_block.png'),
+}
+
+FALLBACK_COLORS = {
+    'grass': color.rgb(100, 180, 100),
+}
+
+class Voxel(Entity):
+    def __init__(self, position=(0,0,0), kind='grass'):
+        tex = BLOCK_TEXTURES.get(kind)
+        clr = color.white if tex else FALLBACK_COLORS.get(kind, color.white)
+        super().__init__(parent=scene, position=position, model='cube', origin_y=0.5,
+                         texture=tex, shader=None, color=clr, collider='box', scale=1)
+        self.kind = kind; self.is_voxel = True
+        world.register_voxel(self)
+
+class World(Entity):
+    def __init__(self, player):
+        super().__init__()
+        self.player = player
+        self.voxel_map = {}
+        self.autogen_enabled = False
+    def register_voxel(self, v: Voxel):
+        k = (int(round(v.x)), int(round(v.y)), int(round(v.z)))
+        self.voxel_map[k] = v
+    def get_voxel_at(self, pos: Vec3):
+        k = (int(round(pos.x)), int(round(pos.y)), int(round(pos.z)))
+        return self.voxel_map.get(k)
+    def place_static(self, pos: Vec3, kind='grass'):
+        if not self.get_voxel_at(pos):
+            Voxel(position=pos, kind=kind)
+
+# ----------------- 場景 -----------------
+app = Ursina()
+player = FirstPersonController()
+player.gravity = 0.5
+player.position = (0, 6, 0)
+player.cursor.visible = True
+
+world = World(player)
+
+# 地面（僅視覺）
+ground_tex = BLOCK_TEXTURES['grass'] or 'white_cube'
+ground_col = color.white if BLOCK_TEXTURES['grass'] else FALLBACK_COLORS['grass']
+Entity(model='quad', rotation_x=-90, scale=256, y=0, texture=ground_tex, color=ground_col)
+
+toast = Text(text='', origin=(0,0), position=(0, -0.43), parent=camera.ui, scale=1.0, color=color.azure)
+def show_toast(msg, seconds=1.5):
+    toast.text = msg; invoke(lambda: setattr(toast, 'text', ''), delay=seconds)
+
+# ----------------- 安全草地平台 -----------------
+def build_safe_pad(center: Vec3, size:int=7, y:int=None, kind:str='grass'):
+    cx, cz = int(round(center.x)), int(round(center.z))
+    base_y = int(round(center.y)) - 1 if y is None else int(y)
+    base_y = max(0, base_y)
+    half = size//2
+    placed = 0
+    for dx in range(-half, half+1):
+        for dz in range(-half, half+1):
+            pos = Vec3(cx+dx, base_y, cz+dz)
+            if world.get_voxel_at(pos) is None:
+                world.place_static(pos, kind); placed += 1
+    return placed
+
+# ----------------- 存讀 -----------------
+from pathlib import Path
+def slot_path(slot:int) -> Path: return (BASE_DIR / 'saves' / f'world_slot{slot}.json')
+def get_all_voxels(): return list(world.voxel_map.values())
+def save_to_slot(slot:int):
+    voxels = get_all_voxels()
+    data = {'version': 5, 'time': time.time(), 'slot': slot,
+            'voxels': [{'x': int(v.x), 'y': int(v.y), 'z': int(v.z), 'kind': v.kind} for v in voxels]}
+    path = slot_path(slot); path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    show_toast(f'已存到槽 {slot}（{len(voxels)} 塊）')
+def clear_voxels():
+    for v in list(world.voxel_map.values()): destroy(v)
+    world.voxel_map.clear()
+def load_from_slot(slot:int):
+    path = slot_path(slot)
+    if not path.exists(): show_toast(f'槽 {slot} 尚無存檔'); return
+    try: data = json.loads(path.read_text('utf-8'))
+    except Exception as e: show_toast(f'讀檔錯誤：{e}'); return
+    clear_voxels(); vox = data.get('voxels', [])
+    for it in vox: world.place_static(Vec3(it['x'], it['y'], it['z']), it.get('kind','grass'))
+    # 安全高度
+    if vox:
+        maxy = max(it['y'] for it in vox)
+        safe_y = max(2, int(maxy) + 3)
+    else:
+        safe_y = 2
+    player.position = Vec3(0, safe_y, 0)
+    # 安全草地平台
+    placed = build_safe_pad(player.position, size=7)
+    show_toast(f'已從槽 {slot} 載入（{len(vox)} 塊）。安全草地鋪設 {placed} 塊')
+
+# ----------------- 輸入 -----------------
+def input(key):
+    if key == 'f1': save_to_slot(1)
+    if key == 'f6': load_from_slot(1)
+
+app.run()

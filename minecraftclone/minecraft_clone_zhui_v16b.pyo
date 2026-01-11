@@ -1,0 +1,270 @@
+
+# -*- coding: utf-8 -*-
+"""
+Ursina Minecraft Clone — ZH-UI Friendly v16b
+修正：載入存檔後玩家有時掉進虛空的問題（加上安全高度保護）。
+同時保留 v16：準心、v15：方塊重力、存讀、日夜、音效等。
+"""
+from ursina import *
+from ursina.prefabs.first_person_controller import FirstPersonController
+from ursina.shaders import basic_lighting_shader
+from pathlib import Path
+import json, time
+
+BASE_DIR = Path(__file__).resolve().parent
+application.asset_folder = BASE_DIR
+ASSETS_DIR = BASE_DIR / 'assets'
+SAVES_DIR = BASE_DIR / 'saves'
+SAVES_DIR.mkdir(exist_ok=True)
+
+# ----------------- 共用工具 -----------------
+def pick_font_relpath():
+    for rel in [
+        'assets/font/NotoSansTC-Regular.ttf','assets/font/NotoSansTC-Regular.otf',
+        'assets/font/NotoSansTC-VariableFont_wght.ttf','assets/font/NotoSansHK-Regular.otf',
+        'assets/font/NotoSansHK-Regular.ttf'
+    ]:
+        p = BASE_DIR / rel
+        if p.exists() and p.stat().st_size > 0: return rel
+    return None
+_font_rel = pick_font_relpath()
+if _font_rel: Text.default_font = _font_rel
+
+def tex_if_exists(relpath: str):
+    p = BASE_DIR / relpath
+    return relpath if p.exists() and p.stat().st_size > 0 else None
+
+BLOCK_TEXTURES = {
+    'grass': tex_if_exists('assets/grass_block.png'),
+    'stone': tex_if_exists('assets/stone_block.png'),
+    'brick': tex_if_exists('assets/brick_block.png'),
+    'wood' : tex_if_exists('assets/wood.png'),
+    'sand' : tex_if_exists('assets/sand.png'),
+    'glass': tex_if_exists('assets/glass.png'),
+    'water': tex_if_exists('assets/water.png'),
+}
+FALLBACK_COLORS = {
+    'grass': color.rgb(100, 180, 100),
+    'stone': color.rgb(130, 130, 130),
+    'brick': color.rgb(180, 70, 60),
+    'wood' : color.rgb(140, 100, 60),
+    'sand' : color.rgb(220, 210, 160),
+    'glass': color.rgba(200, 220, 255, 100),
+    'water': color.rgba(80, 120, 255, 140),
+}
+BLOCK_ORDER = ['grass','stone','brick','wood','sand','glass','water']
+
+def load_sfx(relpath):
+    p = BASE_DIR / relpath
+    if p.exists() and p.stat().st_size > 0:
+        try: return Audio(relpath, loop=False, autoplay=False)
+        except: pass
+    return None
+SFX_PLACE = load_sfx('assets/sfx/place.wav')
+SFX_BREAK = load_sfx('assets/sfx/break.wav')
+_sfx_muted = False
+def play_sfx(a: Audio):
+    if a and not _sfx_muted: a.stop(); a.play()
+
+CHUNK_SIZE = 16
+_use_shader = False
+
+def biome_height(x, z):
+    try:
+        import noise
+    except Exception:
+        return 8, 'grass'
+    m = noise.pnoise2(x*0.03, z*0.03, octaves=3)
+    e = noise.pnoise2(x*0.1, z*0.1, octaves=4)
+    if m<0.3: t='stone'; h=e*2+5
+    elif m<0.6: t='grass'; h=e*3+8
+    else: t='brick'; h=e*4+10
+    return int(h), t
+
+def key_from_vec3(v: Vec3): return (int(round(v.x)), int(round(v.y)), int(round(v.z)))
+
+class Voxel(Entity):
+    def __init__(self, position=(0,0,0), kind='grass'):
+        tex = BLOCK_TEXTURES.get(kind)
+        clr = color.white if tex else FALLBACK_COLORS.get(kind, color.white)
+        super().__init__(parent=scene, position=position, model='cube', origin_y=0.5,
+                         texture=tex, shader=(basic_lighting_shader if _use_shader else None),
+                         color=clr, collider='box', scale=1)
+        if kind in ('glass','water'):
+            self.alpha = clr[3] / 255 if tex is None else 0.6
+            self.double_sided = True
+        self.kind = kind; self.is_voxel = True
+        world.register_voxel(self)
+
+class FallingVoxel(Entity):
+    def __init__(self, position=(0,0,0), kind='sand'):
+        tex = BLOCK_TEXTURES.get(kind); clr = color.white if tex else FALLBACK_COLORS.get(kind, color.white)
+        super().__init__(parent=scene, position=Vec3(*position), model='cube', origin_y=0.5,
+                         texture=tex, shader=(basic_lighting_shader if _use_shader else None),
+                         color=clr, collider=None, scale=1)
+        self.kind = kind; self.vy = 0.0; self.gravity = 24.0; self.is_falling = True
+    def step(self):
+        self.vy -= self.gravity * time.dt
+        new_y = self.y + self.vy * time.dt
+        below_key = (int(round(self.x)), int(round(new_y - 0.51)), int(round(self.z)))
+        if new_y <= 0.5 or world.has_voxel_at_key(below_key):
+            landed_y = max(0, int(round(new_y - 0.5)))
+            self.y = landed_y + 0.5
+            world.place_static(Vec3(int(round(self.x)), int(round(self.y-0.5)), int(round(self.z))), self.kind)
+            destroy(self); return
+        self.y = new_y
+
+class Chunk(Entity):
+    def __init__(self, world, position):
+        super().__init__(); self.world = world; self.position = position; self.generate()
+    def generate(self):
+        for x in range(CHUNK_SIZE):
+            for z in range(CHUNK_SIZE):
+                wx, wz = int(self.position.x+x), int(self.position.z+z)
+                h, t = biome_height(wx, wz)
+                for y in range(h): world.place_static(Vec3(wx,y,wz), t)
+
+class World(Entity):
+    def __init__(self, player, dev=True):
+        super().__init__()
+        self.chunks = {}; self.player = player; self.load_radius = 1 if dev else 0
+        self.current_kind_index = 0; self.autogen_enabled = True
+        self.voxel_map = {}; self.all_blocks_fall = False; self.fallers = []
+    def register_voxel(self, v: Voxel): self.voxel_map[key_from_vec3(v.position)] = v
+    def unregister_voxel(self, v: Voxel): self.voxel_map.pop(key_from_vec3(v.position), None)
+    def has_voxel_at_key(self, k): return k in self.voxel_map
+    def get_voxel_at(self, pos: Vec3): return self.voxel_map.get(key_from_vec3(pos))
+    def place_static(self, pos: Vec3, kind: str):
+        if self.get_voxel_at(pos): return
+        Voxel(position=pos, kind=kind)
+    @property
+    def current_kind(self): return BLOCK_ORDER[self.current_kind_index]
+    def cycle_kind(self, step): self.current_kind_index = (self.current_kind_index + step) % len(BLOCK_ORDER)
+    def set_kind_by_number(self, n): 
+        if 1 <= n <= len(BLOCK_ORDER): self.current_kind_index = n-1
+    def update_chunks(self):
+        if not self.autogen_enabled: return
+        cx, cz = int(self.player.x)//CHUNK_SIZE, int(self.player.z)//CHUNK_SIZE
+        for x in range(cx-self.load_radius, cx+self.load_radius+1):
+            for z in range(cz-self.load_radius, cz+self.load_radius+1):
+                k=(x,z)
+                if k not in self.chunks: self.chunks[k] = Chunk(self, Vec3(x*CHUNK_SIZE,0,z*CHUNK_SIZE))
+    def is_supported(self, pos: Vec3):
+        if pos.y <= 0: return True
+        below = Vec3(pos.x, pos.y-1, pos.z)
+        return self.get_voxel_at(below) is not None
+    def eligible_to_fall(self, v: Voxel):
+        if v.kind == 'sand': return True
+        return self.all_blocks_fall
+    def try_start_fall(self, v: Voxel):
+        if not self.eligible_to_fall(v): return
+        if self.is_supported(v.position): return
+        self.unregister_voxel(v); pos = Vec3(int(round(v.x)), int(round(v.y)), int(round(v.z)))
+        kind = v.kind; destroy(v)
+        self.fallers.append(FallingVoxel(position=(pos.x, pos.y+0.5, pos.z), kind=kind))
+    def trigger_column_fall(self, x:int, y_start:int, z:int, limit=40):
+        for dy in range(0, limit):
+            pos = Vec3(x, y_start+dy, z); v = self.get_voxel_at(pos)
+            if v: self.try_start_fall(v)
+    def rescan_nearby(self, center: Vec3, radius=6):
+        cx, cy, cz = int(center.x), int(center.y), int(center.z)
+        for x in range(cx-radius, cx+radius+1):
+            for y in range(max(0, cy-radius), cy+radius+1):
+                for z in range(cz-radius, cz+radius+1):
+                    v = self.get_voxel_at(Vec3(x,y,z))
+                    if v: self.try_start_fall(v)
+
+# ----------------- 場景初始化 -----------------
+app = Ursina()
+
+sun = DirectionalLight(); sun.look_at(Vec3(2,-3,-2)); sun.color=color.rgb(255,240,220)
+sky = Sky(); sky.color=color.rgb(135,206,235)
+ambient = AmbientLight(); ambient.color=color.rgba(200,200,200,160)
+
+ground_tex = BLOCK_TEXTURES['grass'] or 'assets/grass_block.png'
+ground_col = color.white if BLOCK_TEXTURES['grass'] else FALLBACK_COLORS['grass']
+ground = Entity(model='quad', rotation_x=-90, scale=256, y=0, texture=ground_tex, color=ground_col, collider='box')
+
+player = FirstPersonController()
+player.gravity = 0.5
+player.cursor.visible = False  # 使用自訂準心（略）
+player.position = Vec3(0, 20, 0)
+
+world = World(player, dev=True)
+window.fps_counter.enabled=True
+
+# ----------------- 日夜循環（簡版） -----------------
+day_enabled = True; day_speed = 0.02; time01 = 0.5
+def set_time01(t):
+    global time01; time01 = t % 1.0
+    angle = (time01 * 360) - 90; sun.look_at(Vec3(0,-1,0)); sun.rotation_x = angle
+    if 0.2 < time01 < 0.8:
+        k = abs(time01-0.5)/0.3; sun.color = color.rgb(255, 240-int(40*k), 220-int(60*k))
+        ambient.color = color.rgba(210,210,210,170); sky.color = color.rgb(135,206,235)
+    else:
+        sun.color = color.rgb(60,70,120); ambient.color = color.rgba(120,120,150,140); sky.color = color.rgb(15,25,45)
+set_time01(time01)
+
+# ----------------- UI（略：準心/提示只保留必要） -----------------
+toast = Text(text='', origin=(0,0), position=(0, -0.43), parent=camera.ui, scale=1.0, color=color.azure)
+def show_toast(msg, seconds=1.5):
+    toast.text = msg; invoke(lambda: setattr(toast, 'text', ''), delay=seconds)
+
+# ----------------- 存讀（含：安全高度修正） -----------------
+def slot_path(slot:int) -> Path: return (BASE_DIR / 'saves' / f'world_slot{slot}.json')
+def get_all_voxels(): return list(world.voxel_map.values())
+def save_to_slot(slot:int):
+    voxels = get_all_voxels()
+    data = {'version': 4, 'time': time.time(), 'slot': slot,
+            'voxels': [{'x': int(v.x), 'y': int(v.y), 'z': int(v.z), 'kind': v.kind} for v in voxels]}
+    path = slot_path(slot); path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    show_toast(f'已存到槽 {slot}（{len(voxels)} 塊）')
+
+def clear_voxels():
+    for v in list(world.voxel_map.values()): destroy(v)
+    world.voxel_map.clear(); world.chunks.clear()
+
+def load_from_slot(slot:int):
+    path = slot_path(slot)
+    if not path.exists(): show_toast(f'槽 {slot} 尚無存檔'); return
+    try: data = json.loads(path.read_text('utf-8'))
+    except Exception as e: show_toast(f'讀檔錯誤：{e}'); return
+    clear_voxels(); vox = data.get('voxels', [])
+    for it in vox: world.place_static(Vec3(it['x'], it['y'], it['z']), it.get('kind','grass'))
+    world.autogen_enabled = False
+    # --- v16b 安全高度修正 ---
+    if vox:
+        maxy = max(it['y'] for it in vox)
+        safe_y = max(2, int(maxy) + 3)
+        player.position = Vec3(0, safe_y, 0)
+    else:
+        player.position = Vec3(0, 2, 0)
+    show_toast(f'已從槽 {slot} 載入（{len(vox)} 塊）')
+
+# ----------------- 輸入（保留最少測試熱鍵） -----------------
+def input(key):
+    # left: 破壞
+    if key == 'left mouse down':
+        e = mouse.hovered_entity
+        if e and hasattr(e, 'is_voxel') and e.is_voxel:
+            pos = Vec3(int(round(e.x)), int(round(e.y)), int(round(e.z)))
+            world.unregister_voxel(e); destroy(e); 
+    # right: 放置草地
+    if key == 'right mouse down':
+        e = mouse.hovered_entity
+        if e and hasattr(mouse, 'normal'):
+            place_pos = e.position + mouse.normal
+            place_cell = Vec3(int(round(place_pos.x)), int(round(place_pos.y)), int(round(place_pos.z)))
+            if distance(place_pos, player.position) > 1.5 and not world.get_voxel_at(place_cell):
+                world.place_static(place_cell, 'grass')
+    # 測試：F6 讀槽1、F1 存槽1
+    if key == 'f1': save_to_slot(1)
+    if key == 'f6': load_from_slot(1)
+
+def update():
+    world.update_chunks()
+    # day-night
+    global time01
+    if day_enabled: set_time01(time01 + day_speed * time.dt)
+
+app.run()

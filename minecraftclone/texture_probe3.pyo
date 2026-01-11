@@ -1,0 +1,53 @@
+
+# -*- coding: utf-8 -*-
+"""
+texture_probe3.py — 最小可見貼圖（用 Ursina 的 load_texture 與字串路徑）
+目標：排除 Panda3D loader 物件相容性；強制用字串路徑綁貼圖。
+熱鍵：X 關天空、W 線框、H shader、↑/↓ 相機高度
+"""
+from ursina import *
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+application.asset_folder = BASE_DIR
+print('[Probe3] base_dir =', BASE_DIR)
+
+app = Ursina()
+
+# 直接用字串路徑，並用 ursina.load_texture 載入（但綁定時仍給字串）
+tex_path = 'assets/grass_block.png'
+tex = load_texture(tex_path)
+print('[Probe3] load_texture returned:', tex)
+
+sky = Sky()
+ground = Entity(model='quad', rotation_x=-90, scale=40, y=0, texture=tex_path, color=color.white, collider='box')
+cube = Entity(model='cube', texture=tex_path, color=color.white, y=2, scale=2, collider='box')
+
+print('[Probe3] ground.texture =', ground.texture)
+print('[Probe3] cube.texture   =', cube.texture)
+
+camera.position = (0, 5, -10)
+camera.look_at(cube)
+
+wire = False
+use_shader = False
+def input(key):
+    global wire, use_shader
+    if key == 'x':
+        sky.enabled = not sky.enabled
+        print('sky:', 'on' if sky.enabled else 'off')
+    if key == 'w':
+        wire = not wire
+        application.base.toggleWireframe()
+        print('wireframe:', wire)
+    if key == 'h':
+        use_shader = not use_shader
+        s = ursina.shaders.basic_lighting_shader if use_shader else None
+        cube.shader = s; ground.shader = s
+        print('shader:', 'on' if use_shader else 'off')
+    if key == 'up arrow':
+        camera.y += 1
+    if key == 'down arrow':
+        camera.y -= 1
+
+app.run()

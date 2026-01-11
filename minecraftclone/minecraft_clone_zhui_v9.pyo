@@ -1,0 +1,122 @@
+
+# -*- coding: utf-8 -*-
+"""
+Ursina Minecraft Clone — ZH-UI Friendly v9 (Simple & Robust)
+- 使用內建 model='cube' + 貼圖「字串路徑」(與 texture_probe3 相同做法)
+- 固定資源根目錄到腳本同層；大地板 + 碰撞 + 安全出生點
+- H: 切換 basic lighting；J: 三段亮度
+"""
+from ursina import *
+from ursina.prefabs.first_person_controller import FirstPersonController
+from ursina.shaders import basic_lighting_shader
+from pathlib import Path
+import noise
+
+BASE_DIR = Path(__file__).resolve().parent
+application.asset_folder = BASE_DIR
+ASSETS_DIR = BASE_DIR / 'assets'
+print('[v9] base_dir =', BASE_DIR)
+
+# ---- Textures (string paths, most compatible) ----
+BLOCK_TEXTURES = {
+    'grass': 'assets/grass_block.png',
+    'stone': 'assets/stone_block.png',
+    'brick': 'assets/brick_block.png',
+}
+
+# ---- World / generation ----
+CHUNK_SIZE = 16
+_use_shader = False
+
+def biome_height(x, z):
+    m = noise.pnoise2(x*0.03, z*0.03, octaves=3)
+    e = noise.pnoise2(x*0.1, z*0.1, octaves=4)
+    if m<0.3: t='stone'; h=e*2+5
+    elif m<0.6: t='grass'; h=e*3+8
+    else: t='brick'; h=e*4+10
+    return int(h), t
+
+class Voxel(Entity):
+    def __init__(self, position=(0,0,0), kind='grass'):
+        super().__init__(
+            parent=scene,
+            position=position,
+            model='cube',                    # 內建 UV 完整
+            origin_y=0.5,
+            texture=BLOCK_TEXTURES[kind],   # ⭐ 字串路徑
+            shader=(basic_lighting_shader if _use_shader else None),
+            color=color.white,
+            collider='box',
+            scale=1
+        )
+
+class Chunk(Entity):
+    def __init__(self, world, position):
+        super().__init__()
+        self.world = world; self.position = position
+        self.generate()
+    def generate(self):
+        for x in range(CHUNK_SIZE):
+            for z in range(CHUNK_SIZE):
+                wx, wz = int(self.position.x+x), int(self.position.z+z)
+                h, t = biome_height(wx, wz)
+                for y in range(h):
+                    Voxel(position=Vec3(wx,y,wz), kind=t)
+
+class World(Entity):
+    current_block='grass'
+    def __init__(self, player, dev=True):
+        super().__init__()
+        self.chunks = {}; self.player = player
+        self.load_radius = 1 if dev else 0
+    def update_chunks(self):
+        cx, cz = int(self.player.x)//CHUNK_SIZE, int(self.player.z)//CHUNK_SIZE
+        for x in range(cx-self.load_radius, cx+self.load_radius+1):
+            for z in range(cz-self.load_radius, cz+self.load_radius+1):
+                k=(x,z)
+                if k not in self.chunks:
+                    self.chunks[k] = Chunk(self, Vec3(x*CHUNK_SIZE,0,z*CHUNK_SIZE))
+
+# ---- Scene ----
+app = Ursina()
+
+sun = DirectionalLight(); sun.look_at(Vec3(2,-3,-2)); sun.color=color.rgb(255,240,220)
+sky = Sky(); sky.color=color.rgb(135,206,235)
+ambient = AmbientLight(); ambient.color=color.rgba(200,200,200,160)
+
+# 超大地板（保險可見）
+ground = Entity(model='quad', rotation_x=-90, scale=256, y=0, texture=BLOCK_TEXTURES['grass'],
+                color=color.white, collider='box')
+
+player = FirstPersonController()
+player.gravity = 0.5
+player.cursor.visible = False
+player.position = Vec3(0, 20, 0)  # 安全出生
+
+world = World(player, dev=True)
+window.fps_counter.enabled=True
+
+info = Text(text='H: Toggle Shader  |  J: Light x3', position=(-0.5,0.4), parent=camera.ui, scale=1.2)
+
+def input(key):
+    global _use_shader
+    if key=='h':
+        _use_shader = not _use_shader
+        for c in world.chunks.values():
+            for e in c.children:
+                e.shader = (basic_lighting_shader if _use_shader else None)
+        ground.shader = (basic_lighting_shader if _use_shader else None)
+        print('[v9] shader:', 'ON' if _use_shader else 'OFF')
+    elif key=='j':
+        # 三段亮度
+        if ambient.color[0] < 150:
+            ambient.color=color.rgba(200,200,200,160); sun.color=color.rgb(255,240,220)
+        elif ambient.color[0] < 230:
+            ambient.color=color.rgba(230,230,230,180); sun.color=color.rgb(255,255,240)
+        else:
+            ambient.color=color.rgba(140,140,140,140); sun.color=color.rgb(220,210,200)
+
+def update():
+    world.update_chunks()
+
+app.run()
